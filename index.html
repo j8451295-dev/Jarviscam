@@ -1,0 +1,837 @@
+<!doctype html>
+
+<html lang="en">
+
+<head>
+
+<meta charset="utf-8" />
+
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+
+<title>JARVIS AI — Motion Auto-Record</title>
+
+<style>
+
+  body{background:black;color:cyan;font-family:Arial, sans-serif;text-align:center;margin:0;padding:0;min-height:100vh}
+
+  body::before{content:"";position:fixed;inset:0;background-image:linear-gradient(to right, rgba(0,255,255,0.12) 1px, transparent 1px),linear-gradient(to bottom, rgba(0,255,255,0.06) 1px, transparent 1px);background-size:40px 40px;z-index:-1}
+
+  #commands{margin:14px auto;background:rgba(0,100,150,0.6);padding:12px;border-radius:12px;color:#fff;max-width:92%;text-align:left}
+
+  #circle{width:160px;height:160px;border-radius:50%;border:3px solid cyan;margin:28px auto;display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:700;text-shadow:0 0 10px cyan;box-shadow:0 0 20px cyan,inset 0 0 12px cyan}
+
+  #circle.active{box-shadow:0 0 36px cyan,inset 0 0 20px cyan}
+
+  #voiceBtn{margin-top:8px;padding:10px 18px;font-size:16px;background:cyan;border:none;border-radius:10px;cursor:pointer}
+
+  #status{margin:10px;font-size:15px}
+
+  .camera-controls{margin:12px auto;display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+
+  .control-btn{padding:8px 12px;background:rgba(0,200,255,0.18);color:white;border:1px solid cyan;border-radius:6px;cursor:pointer}
+
+  video,img{margin-top:12px;border:2px solid cyan;border-radius:10px;max-width:90%}
+
+  .gallery{display:flex;flex-wrap:wrap;gap:10px;justify-content:center;margin-top:16px}
+
+  .gallery-item{width:150px;height:110px;object-fit:cover;border-radius:8px;border:1px solid cyan}
+
+  .small{font-size:12px;color:#aaffff}
+
+</style>
+
+</head>
+
+<body>
+
+  <div id="commands">
+
+    <b>Try saying:</b><br>
+
+    - Open Camera / Click photo / Record video / Stop recording / Show gallery / Clear gallery / Enable motion detection / Disable motion detection
+
+    <div class="small">(Use Chrome on Android/desktop for best results; page must be HTTPS or localhost)</div>
+
+  </div>
+
+  <div id="circle">JARVIS</div>
+
+  <button id="voiceBtn">🎤 Activate Voice</button>
+
+  <div id="status">Status: Idle</div>
+
+  <div class="camera-controls" id="cameraControls" style="display:none">
+
+    <button class="control-btn" onclick="switchCamera('front')">Front</button>
+
+    <button class="control-btn" onclick="switchCamera('back')">Back</button>
+
+    <button class="control-btn" onclick="takePhoto()">Take Photo</button>
+
+    <button class="control-btn" onclick="manualStartRecording()">Record</button>
+
+    <button class="control-btn" onclick="manualStopRecording()">Stop</button>
+
+    <button class="control-btn" onclick="showGallery()">Show Gallery</button>
+
+    <button class="control-btn" onclick="clearGallery()">Clear Gallery</button>
+
+    <button class="control-btn" onclick="closeCamera()">Close Camera</button>
+
+  </div>
+
+  <div id="output"></div>
+
+  <div id="gallery" class="gallery"></div>
+
+<script>
+
+/* ---------- Feature / state detection ---------- */
+
+const statusEl = document.getElementById('status');
+
+const circleEl = document.getElementById('circle');
+
+const output = document.getElementById('output');
+
+const cameraControls = document.getElementById('cameraControls');
+
+const galleryEl = document.getElementById('gallery');
+
+const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+
+let recognition = null;
+
+if (SpeechRecognition) {
+
+  recognition = new SpeechRecognition();
+
+  recognition.continuous = false;
+
+  recognition.interimResults = false;
+
+} else {
+
+  document.getElementById('voiceBtn').disabled = true;
+
+  document.getElementById('voiceBtn').textContent = 'Voice not supported';
+
+  console.warn('SpeechRecognition not supported in this browser.');
+
+}
+
+/* ---------- app state ---------- */
+
+let currentStream = null;          // video stream (video track)
+
+let currentAudioStream = null;     // audio stream used only for recording (stopped after recording)
+
+let usingBackCamera = false;
+
+let mediaRecorder = null;
+
+let recordedChunks = [];
+
+let photos = JSON.parse(localStorage.getItem('jarvisPhotos') || '[]');
+
+let videos = []; // in-memory only (blob URLs); we will not store blobs in localStorage
+
+let fmAudio = null;
+
+/* Motion detection config */
+
+let motion = {
+
+  enabled: true,
+
+  intervalMs: 220,
+
+  threshold: 12,      // lower -> more sensitive, higher -> less sensitive
+
+  stopAfterMs: 4000,
+
+  width: 160,         // downscale width to compute diff (keeps CPU low)
+
+  sampleStep: 4,      // sample every N pixels in the buffer
+
+  _intervalId: null,
+
+  _lastGray: null,
+
+  _timeoutId: null
+
+};
+
+/* Initialize gallery on load */
+
+updateGallery();
+
+/* ---------- Speech recognition handlers ---------- */
+
+if (recognition) {
+
+  recognition.onstart = () => {
+
+    status('Listening...');
+
+    circleEl.classList.add('active');
+
+  };
+
+  recognition.onend = () => {
+
+    status('Idle');
+
+    circleEl.classList.remove('active');
+
+  };
+
+  recognition.onresult = (ev) => {
+
+    const txt = ev.results[0][0].transcript.toLowerCase();
+
+    status('You said: ' + txt);
+
+    handleCommand(txt);
+
+  };
+
+}
+
+/* safe start for recognition */
+
+document.getElementById('voiceBtn').onclick = () => {
+
+  if (!recognition) return;
+
+  try { recognition.start(); }
+
+  catch (e) { console.warn('recognition.start() error', e); status('Voice error: ' + e.message); }
+
+};
+
+/* ---------- Speak helper ---------- */
+
+function speak(text) {
+
+  try {
+
+    const s = new SpeechSynthesisUtterance(text);
+
+    s.lang = 'en-US';
+
+    window.speechSynthesis.speak(s);
+
+  } catch (e) { console.warn('TTS error', e); }
+
+}
+
+function stopSpeaking(){ window.speechSynthesis.cancel(); }
+
+/* ---------- Command handling (voice + UI) ---------- */
+
+function handleCommand(cmd) {
+
+  if (cmd.includes('time')) { speak(new Date().toLocaleTimeString()); }
+
+  else if (cmd.includes('joke')) { speak('Why did the computer get cold? Because it left its Windows open!'); }
+
+  else if (cmd.includes('who are you')) { speak('I am JARVIS, your personal assistant.'); }
+
+  else if (cmd.includes('open camera')) { startCamera(); }
+
+  else if (cmd.includes('switch to back') || cmd.includes('back camera')) { switchCamera('back'); }
+
+  else if (cmd.includes('switch to front') || cmd.includes('front camera')) { switchCamera('front'); }
+
+  else if (cmd.includes('click photo') || cmd.includes('take photo')) { takePhoto(); }
+
+  else if (cmd.includes('record video')) { manualStartRecording(); }
+
+  else if (cmd.includes('stop recording')) { manualStopRecording(); }
+
+  else if (cmd.includes('show gallery')) { showGallery(); speak('Showing gallery'); }
+
+  else if (cmd.includes('clear gallery')) { clearGallery(); speak('Cleared gallery'); }
+
+  else if (cmd.includes('enable motion')) { motion.enabled = true; speak('Motion detection enabled'); }
+
+  else if (cmd.includes('disable motion')) { motion.enabled = false; speak('Motion detection disabled'); }
+
+  else if (cmd.includes('shutdown')) { speak('Shutting down'); document.body.innerHTML = '<h1 style="color:red;text-align:center">JARVIS Powered Off</h1>'; }
+
+  else speak('Sorry, I did not understand that.');
+
+}
+
+/* ---------- UI status ---------- */
+
+function status(text) {
+
+  statusEl.textContent = 'Status: ' + text;
+
+  console.log('[JARVIS] ', text);
+
+}
+
+/* ---------- Camera control ---------- */
+
+async function startCamera() {
+
+  // stop existing
+
+  if (currentStream) { closeCamera(); }
+
+  const constraints = {
+
+    video: {
+
+      facingMode: usingBackCamera ? 'environment' : 'user',
+
+      width: { ideal: 1280 },
+
+      height: { ideal: 720 }
+
+    },
+
+    audio: false
+
+  };
+
+  try {
+
+    status('Requesting camera...');
+
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+
+    currentStream = stream;
+
+    let video = document.getElementById('cameraView');
+
+    if (!video) {
+
+      video = document.createElement('video');
+
+      video.id = 'cameraView';
+
+      video.autoplay = true;
+
+      video.playsInline = true;
+
+      output.appendChild(video);
+
+    }
+
+    video.srcObject = stream;
+
+    cameraControls.style.display = 'flex';
+
+    status('Camera opened');
+
+    // start motion detection only when camera ready
+
+    video.onloadedmetadata = () => {
+
+      video.play().catch(()=>{});
+
+      if (motion.enabled) startMotionDetection(video);
+
+    };
+
+  } catch (err) {
+
+    console.error('camera error', err);
+
+    status('Camera error: ' + (err.message || err.name));
+
+    speak('Unable to access camera. Check permissions and HTTPS.');
+
+  }
+
+}
+
+function switchCamera(type) {
+
+  usingBackCamera = (type === 'back');
+
+  if (currentStream) {
+
+    currentStream.getTracks().forEach(t => t.stop());
+
+    currentStream = null;
+
+  }
+
+  startCamera();
+
+}
+
+function closeCamera() {
+
+  // stop motion detection
+
+  stopMotionDetection();
+
+  if (currentStream) {
+
+    currentStream.getTracks().forEach(t => t.stop());
+
+    currentStream = null;
+
+  }
+
+  if (currentAudioStream) {
+
+    currentAudioStream.getTracks().forEach(t => t.stop());
+
+    currentAudioStream = null;
+
+  }
+
+  const v = document.getElementById('cameraView'); if (v) v.remove();
+
+  cameraControls.style.display = 'none';
+
+  status('Camera closed');
+
+  speak('Camera closed');
+
+}
+
+/* ---------- Photos ---------- */
+
+function takePhoto() {
+
+  const video = document.getElementById('cameraView');
+
+  if (!video || !currentStream) { speak('Camera not open'); status('Cannot take photo: camera closed'); return; }
+
+  const canvas = document.createElement('canvas');
+
+  canvas.width = video.videoWidth || 640;
+
+  canvas.height = video.videoHeight || 480;
+
+  const ctx = canvas.getContext('2d');
+
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+  const data = canvas.toDataURL('image/png');
+
+  photos.push(data);
+
+  try { localStorage.setItem('jarvisPhotos', JSON.stringify(photos)); } catch (e) { console.warn('Could not save photo to localStorage', e); }
+
+  updateGallery();
+
+  speak('Photo taken');
+
+  status('Photo saved');
+
+}
+
+/* ---------- Recording (manual + auto triggered) ---------- */
+
+async function manualStartRecording() { startRecording(true); } // user-initiated
+
+function manualStopRecording() { stopRecording(); }
+
+async function startRecording(userInitiated = false) {
+
+  // check MediaRecorder
+
+  if (!('MediaRecorder' in window)) { speak('Recording not supported in this browser'); status('MediaRecorder not supported'); return; }
+
+  if (!currentStream) { speak('Open camera before recording'); status('Camera not open'); return; }
+
+  if (mediaRecorder && mediaRecorder.state === 'recording') { status('Already recording'); return; }
+
+  recordedChunks = [];
+
+  // Try to get microphone - if it fails, we record video-only
+
+  try {
+
+    currentAudioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+  } catch (err) {
+
+    console.warn('No mic or permission denied for audio, recording video-only', err);
+
+    currentAudioStream = null;
+
+  }
+
+  const tracks = [...currentStream.getVideoTracks()];
+
+  if (currentAudioStream) tracks.push(...currentAudioStream.getAudioTracks());
+
+  const combined = new MediaStream(tracks);
+
+  let mime = 'video/webm;codecs=vp8,opus';
+
+  if (!MediaRecorder.isTypeSupported(mime)) {
+
+    mime = 'video/webm';
+
+    if (!MediaRecorder.isTypeSupported(mime)) mime = '';
+
+  }
+
+  try {
+
+    mediaRecorder = mime ? new MediaRecorder(combined, { mimeType: mime }) : new MediaRecorder(combined);
+
+  } catch (err) {
+
+    console.error('MediaRecorder construction failed', err);
+
+    status('Recording failed: ' + (err.message || err.name));
+
+    speak('Recording failed');
+
+    return;
+
+  }
+
+  mediaRecorder.ondataavailable = e => { if (e.data && e.data.size > 0) recordedChunks.push(e.data); };
+
+  mediaRecorder.onstart = () => { status('Recording...'); speak(userInitiated ? 'Recording started' : 'Motion auto-recording'); };
+
+  mediaRecorder.onerror = ev => { console.error('MediaRecorder error', ev); status('Recorder error'); };
+
+  mediaRecorder.onstop = () => {
+
+    const blob = new Blob(recordedChunks, { type: 'video/webm' });
+
+    const url = URL.createObjectURL(blob);
+
+    videos.unshift({ url, blob, ts: Date.now() }); // add to in-memory gallery (most recent first)
+
+    // Do NOT store blob URLs in localStorage (they don't persist across sessions)
+
+    updateGallery();
+
+    status('Recording saved');
+
+    // stop audio stream if we created it
+
+    if (currentAudioStream) {
+
+      currentAudioStream.getTracks().forEach(t => t.stop());
+
+      currentAudioStream = null;
+
+    }
+
+    // provide auto-download link (optional)
+
+    const dl = document.createElement('a');
+
+    dl.href = url;
+
+    dl.download = `jarvis_vid_${Date.now()}.webm`;
+
+    dl.textContent = 'Download video';
+
+    dl.style.display = 'block';
+
+    dl.style.color = 'cyan';
+
+    output.appendChild(dl);
+
+    speak('Recording saved');
+
+  };
+
+  try {
+
+    mediaRecorder.start();
+
+    console.log('mediaRecorder started', mediaRecorder);
+
+  } catch (err) {
+
+    console.error('mediaRecorder.start failed', err);
+
+    status('Could not start recorder: ' + err.message);
+
+  }
+
+}
+
+function stopRecording() {
+
+  if (!mediaRecorder || mediaRecorder.state === 'inactive') { status('No recording in progress'); return; }
+
+  mediaRecorder.stop();
+
+  status('Stopping recording...');
+
+}
+
+/* ---------- Gallery ---------- */
+
+function updateGallery() {
+
+  galleryEl.innerHTML = '';
+
+  // photos (persisted)
+
+  photos.forEach((p, i) => {
+
+    const img = document.createElement('img');
+
+    img.src = p;
+
+    img.className = 'gallery-item';
+
+    img.title = 'Photo ' + (i+1);
+
+    img.onclick = () => viewFullImage(p);
+
+    galleryEl.appendChild(img);
+
+  });
+
+  // videos (in-memory)
+
+  videos.forEach((v, i) => {
+
+    const vid = document.createElement('video');
+
+    vid.src = v.url;
+
+    vid.controls = true;
+
+    vid.className = 'gallery-item';
+
+    vid.title = 'Video ' + (i+1);
+
+    galleryEl.appendChild(vid);
+
+  });
+
+}
+
+function showGallery() {
+
+  updateGallery();
+
+  galleryEl.scrollIntoView({behavior:'smooth'});
+
+  status('Gallery shown');
+
+}
+
+function clearGallery() {
+
+  photos = []; videos = [];
+
+  localStorage.removeItem('jarvisPhotos');
+
+  updateGallery();
+
+  status('Gallery cleared');
+
+  speak('Gallery cleared');
+
+}
+
+/* ---------- View helpers ---------- */
+
+function viewFullImage(src) {
+
+  const overlay = document.createElement('div');
+
+  overlay.style.position = 'fixed';
+
+  overlay.style.inset = 0;
+
+  overlay.style.background = 'rgba(0,0,0,0.9)';
+
+  overlay.style.display = 'flex';
+
+  overlay.style.alignItems = 'center';
+
+  overlay.style.justifyContent = 'center';
+
+  overlay.onclick = () => overlay.remove();
+
+  const img = document.createElement('img');
+
+  img.src = src;
+
+  img.style.maxWidth = '92%';
+
+  img.style.maxHeight = '92%';
+
+  overlay.appendChild(img);
+
+  document.body.appendChild(overlay);
+
+}
+
+/* ---------- Motion detection ---------- */
+
+function startMotionDetection(videoEl) {
+
+  stopMotionDetection();
+
+  if (!motion.enabled) { status('Motion detection disabled'); return; }
+
+  if (!videoEl || typeof videoEl === 'undefined') { console.warn('no video for motion detection'); return; }
+
+  // small canvas used to compute frame diffs (downscaled)
+
+  const canvas = document.createElement('canvas');
+
+  const ctx = canvas.getContext('2d');
+
+  motion._intervalId = setInterval(() => {
+
+    if (videoEl.readyState < 2) return; // not enough data yet
+
+    const scaledW = motion.width;
+
+    const aspect = videoEl.videoHeight / (videoEl.videoWidth || (scaledW* (9/16)));
+
+    canvas.width = scaledW;
+
+    canvas.height = Math.max(1, Math.round(scaledW * aspect));
+
+    ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+
+    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+
+    const len = img.data.length;
+
+    const step = motion.sampleStep;
+
+    // compute grayscale and sample differences
+
+    let diffSum = 0;
+
+    let samples = 0;
+
+    if (!motion._lastGray || motion._lastGray.length !== (canvas.width * canvas.height)) {
+
+      motion._lastGray = new Uint8Array(canvas.width * canvas.height);
+
+      // initialize previous frame
+
+      for (let i = 0, p = 0; i < len; i += 4, p++) {
+
+        const r = img.data[i], g = img.data[i+1], b = img.data[i+2];
+
+        motion._lastGray[p] = (r*0.299 + g*0.587 + b*0.114)|0;
+
+      }
+
+      return; // need a next frame to compare
+
+    }
+
+    let pIndex = 0;
+
+    for (let i = 0; i < len; i += 4*step, pIndex += step) {
+
+      const r = img.data[i], g = img.data[i+1], b = img.data[i+2];
+
+      const gray = (r*0.299 + g*0.587 + b*0.114)|0;
+
+      const last = motion._lastGray[pIndex] || 0;
+
+      diffSum += Math.abs(gray - last);
+
+      samples++;
+
+      motion._lastGray[pIndex] = gray;
+
+    }
+
+    if (samples === 0) return;
+
+    const avgDiff = diffSum / samples;
+
+    // debug:
+
+    // console.log('avgDiff', avgDiff);
+
+    if (avgDiff > motion.threshold) {
+
+      // motion detected
+
+      console.log('Motion detected (avgDiff=' + avgDiff + ')');
+
+      status('Motion detected — recording');
+
+      // start recording if not already
+
+      if (!mediaRecorder || mediaRecorder.state !== 'recording') {
+
+        startRecording(false);
+
+      }
+
+      // reset stop timer
+
+      if (motion._timeoutId) clearTimeout(motion._timeoutId);
+
+      motion._timeoutId = setTimeout(() => {
+
+        // stop recording after no-motion period
+
+        if (mediaRecorder && mediaRecorder.state === 'recording') {
+
+          status('No more motion — stopping');
+
+          stopRecording();
+
+        }
+
+      }, motion.stopAfterMs);
+
+    }
+
+  }, motion.intervalMs);
+
+  status('Motion detection active');
+
+}
+
+function stopMotionDetection() {
+
+  if (motion._intervalId) { clearInterval(motion._intervalId); motion._intervalId = null; }
+
+  if (motion._timeoutId) { clearTimeout(motion._timeoutId); motion._timeoutId = null; }
+
+  motion._lastGray = null;
+
+  status('Motion detection stopped');
+
+}
+
+/* ---------- Helpful debugging notes in console ---------- */
+
+console.log('%cJARVIS script loaded — open console for logs and errors', 'color:cyan; font-weight:bold');
+
+status('Idle — ready');
+
+/* ---------- Auto-start tips (not automatic) ---------- */
+
+/* Note: some browsers require a user gesture to play audio or access camera/mic.
+
+   If you try and it fails, check:
+
+   - console errors (permissions or HTTPS)
+
+   - serve page via HTTPS or localhost
+
+   - try in Chrome on Android or desktop Chrome/Edge */
+
+</script>
+
+</body>
+
+</html>
